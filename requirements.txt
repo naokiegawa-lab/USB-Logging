@@ -1,0 +1,5 @@
+PyQt6>=6.6.0
+pyserial>=3.5
+# hidapi: pip install hidapi
+# Windows では libusb-1.0.dll が PATH に必要な場合あり
+hidapi>=0.14.0
