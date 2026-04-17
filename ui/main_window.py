@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QThread, Qt, pyqtSlot
+from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSlot
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -33,6 +33,8 @@ class MainWindow(QMainWindow):
     """USB データロガーのメインウィンドウ。"""
 
     MAX_TABLE_ROWS = 10_000   # メモリ保護のための最大表示行数
+    UI_FLUSH_INTERVAL_MS = 50
+    CSV_TIME_FLUSH_INTERVAL_MS = 500
     MONO_FONT = QFont("Consolas", 9)
 
     # デバイスタイプ定義: (表示名, クラス)
@@ -48,6 +50,15 @@ class MainWindow(QMainWindow):
         self._logger = CsvLogger()
         self._total_bytes = 0
         self._current_device_info: DeviceInfo | None = None
+        self._pending_rows: list[tuple[str, str, str]] = []
+
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(self.UI_FLUSH_INTERVAL_MS)
+        self._ui_timer.timeout.connect(self._flush_pending_rows)
+
+        self._csv_flush_timer = QTimer(self)
+        self._csv_flush_timer.setInterval(self.CSV_TIME_FLUSH_INTERVAL_MS)
+        self._csv_flush_timer.timeout.connect(self._logger.flush)
 
         self.setWindowTitle("USB データロガー")
         self.setMinimumSize(900, 600)
@@ -237,6 +248,10 @@ class MainWindow(QMainWindow):
         self._worker = DeviceWorker(self._device)
         self._worker.start()
 
+        # UI / CSV flush タイマー開始
+        self._ui_timer.start()
+        self._csv_flush_timer.start()
+
         self._set_connected_state(True)
         self._update_status_bar()
 
@@ -244,11 +259,17 @@ class MainWindow(QMainWindow):
         self._do_disconnect()
 
     def _do_disconnect(self) -> None:
+        # タイマー停止 + 残ペンディング行を反映
+        self._ui_timer.stop()
+        self._csv_flush_timer.stop()
+        self._flush_pending_rows()
+
         if self._device is not None:
             self._device.disconnect()
         if self._worker is not None:
             self._worker.wait(2000)
             self._worker = None
+        self._logger.flush()
         self._logger.close()
         self._device = None
         self._current_device_info = None
@@ -276,27 +297,47 @@ class MainWindow(QMainWindow):
         hex_str = data.hex(" ").upper()
         utf8_str = data.decode("utf-8", errors="replace")
 
-        # テーブル行追加
-        row = self._table.rowCount()
-        if row >= self.MAX_TABLE_ROWS:
-            self._table.removeRow(0)
-            row = self._table.rowCount()
+        # UI 反映はタイマー側でバッチ処理。ここではキューに積むだけ。
+        self._pending_rows.append((ts, hex_str, utf8_str))
 
-        self._table.insertRow(row)
-        ts_item = QTableWidgetItem(ts)
-        ts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._table.setItem(row, 0, ts_item)
-        self._table.setItem(row, 1, QTableWidgetItem(hex_str))
-        self._table.setItem(row, 2, QTableWidgetItem(utf8_str))
-        self._table.scrollToBottom()
-
-        self._row_count_label.setText(f"行数: {self._table.rowCount()}")
-
-        # CSV に書き込む
+        # CSV に書き込む (内部で FLUSH_EVERY_ROWS ごとにのみ flush)
         self._logger.write(ts, data)
 
         # 受信バイト数を累積
         self._total_bytes += len(data)
+
+    def _flush_pending_rows(self) -> None:
+        """蓄積された受信行をテーブルへ一括反映する。"""
+        if not self._pending_rows:
+            return
+
+        rows = self._pending_rows
+        self._pending_rows = []
+
+        table = self._table
+        start = table.rowCount()
+
+        # MAX_TABLE_ROWS を超える分を先頭から間引く
+        need_trim = start + len(rows) - self.MAX_TABLE_ROWS
+        if need_trim > 0:
+            for _ in range(need_trim):
+                table.removeRow(0)
+            start = table.rowCount()
+
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(start + len(rows))
+            for i, (ts, hex_str, utf8_str) in enumerate(rows):
+                ts_item = QTableWidgetItem(ts)
+                ts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                table.setItem(start + i, 0, ts_item)
+                table.setItem(start + i, 1, QTableWidgetItem(hex_str))
+                table.setItem(start + i, 2, QTableWidgetItem(utf8_str))
+        finally:
+            table.setUpdatesEnabled(True)
+
+        table.scrollToBottom()
+        self._row_count_label.setText(f"行数: {table.rowCount()}")
         self._update_status_bar()
 
     @pyqtSlot(str)

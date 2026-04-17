@@ -18,12 +18,14 @@ class CsvLogger:
     """
 
     HEADER = ["timestamp", "hex", "utf8_text"]
+    FLUSH_EVERY_ROWS = 200
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._file = None
         self._writer = None
         self._filepath: Optional[Path] = None
+        self._rows_since_flush = 0
 
     def open(self, save_dir: Path) -> Path:
         """ログファイルを開く。ファイル名にタイムスタンプを付与する。
@@ -43,6 +45,7 @@ class CsvLogger:
             self._writer = csv.writer(self._file)
             self._writer.writerow(self.HEADER)
             self._file.flush()
+            self._rows_since_flush = 0
 
         return self._filepath
 
@@ -60,7 +63,18 @@ class CsvLogger:
             if self._writer is None:
                 return
             self._writer.writerow([timestamp, hex_str, utf8_str])
+            self._rows_since_flush += 1
+            if self._rows_since_flush >= self.FLUSH_EVERY_ROWS:
+                self._file.flush()
+                self._rows_since_flush = 0
+
+    def flush(self) -> None:
+        """バッファ済みデータをディスクへフラッシュする。"""
+        with self._lock:
+            if self._file is None:
+                return
             self._file.flush()
+            self._rows_since_flush = 0
 
     def close(self) -> None:
         """ログファイルを閉じる。"""
